@@ -284,6 +284,118 @@ private:
 		}
 	};
 
+	//! Gives the body of a POST to libcurl for one transfer. A POST is not replay-safe, so libcurl may only send
+	//! the body again once the server answered it, as for a redirect.
+	class PostBodyState {
+	public:
+		PostBodyState(HTTPFSCurlClient &client_p, PostRequestInfo &request)
+		    : client(client_p), data(request.buffer_in), size(request.buffer_in_len) {
+			auto curl_size = NumericCast<curl_off_t>(size);
+			try {
+				client.curl->SetOption(CURLOPT_POSTFIELDS, nullptr);
+				client.curl->SetOption(CURLOPT_READFUNCTION, ReadCallback);
+				client.curl->SetOption(CURLOPT_READDATA, this);
+				client.curl->SetOption(CURLOPT_SEEKFUNCTION, SeekCallback);
+				client.curl->SetOption(CURLOPT_SEEKDATA, this);
+				client.curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, curl_size);
+				client.curl->SetOption(CURLOPT_HEADERFUNCTION, HeaderCallback);
+				client.curl->SetOption(CURLOPT_HEADERDATA, this);
+				client.curl->SetOption(CURLOPT_PREREQFUNCTION, RequestCallback);
+				client.curl->SetOption(CURLOPT_PREREQDATA, this);
+			} catch (...) {
+				// Discard a handle that may retain callbacks to this incomplete transfer.
+				client.curl.reset();
+				throw;
+			}
+		}
+
+		~PostBodyState() {
+			try {
+				client.curl->SetOption(CURLOPT_READFUNCTION, nullptr);
+				client.curl->SetOption(CURLOPT_READDATA, nullptr);
+				client.curl->SetOption(CURLOPT_SEEKFUNCTION, nullptr);
+				client.curl->SetOption(CURLOPT_SEEKDATA, nullptr);
+				client.curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(0));
+				client.curl->SetOption(CURLOPT_HEADERFUNCTION, RequestHeaderCallback);
+				client.curl->SetOption(CURLOPT_HEADERDATA, &client.request_info->header_collection);
+				client.curl->SetOption(CURLOPT_PREREQFUNCTION, nullptr);
+				client.curl->SetOption(CURLOPT_PREREQDATA, nullptr);
+			} catch (...) {
+				// Cleanup must not throw or leave callbacks pointing to this destroyed transfer.
+				client.curl.reset();
+			}
+		}
+
+	public:
+		//! Whether libcurl asked for the body again although no final response to it had arrived
+		bool ReplayRefused() const {
+			return replay_refused;
+		}
+
+	private:
+		static size_t HeaderCallback(void *contents, size_t size, size_t nmemb, void *userp) {
+			auto &state = *static_cast<PostBodyState *>(userp);
+			auto &responses = state.client.request_info->header_collection;
+			const auto response_count = responses.size();
+			const auto total_size = RequestHeaderCallback(contents, size, nmemb, static_cast<void *>(&responses));
+			// libcurl has the code of a status line by now and can ask for the body again before the headers end,
+			// an interim response does not answer the body
+			long response_code = 0; // NOLINT(google-runtime-int): required by curl_easy_getinfo
+			if (responses.size() > response_count &&
+			    curl_easy_getinfo(*state.client.curl, CURLINFO_RESPONSE_CODE, &response_code) == CURLE_OK &&
+			    response_code >= 200) {
+				state.final_responses++;
+			}
+			return total_size;
+		}
+
+		//! libcurl calls this before it sends the request, also when it sends it again
+		static int RequestCallback(void *userp, char *, char *, int, int) {
+			auto &state = *static_cast<PostBodyState *>(userp);
+			state.responses_before_request = state.final_responses;
+			return CURL_PREREQFUNC_OK;
+		}
+
+		static size_t ReadCallback(char *buffer, size_t size, size_t nitems, void *userp) {
+			auto &state = *static_cast<PostBodyState *>(userp);
+			if (state.offset == 0) {
+				state.responses_before_body = state.responses_before_request;
+			}
+			auto count = MinValue<idx_t>(size * nitems, state.size - state.offset);
+			memcpy(buffer, state.data + state.offset, count);
+			state.offset += count;
+			return count;
+		}
+
+		static int SeekCallback(void *userp, curl_off_t offset, int origin) {
+			auto &state = *static_cast<PostBodyState *>(userp);
+			if (origin != SEEK_SET || offset != 0) {
+				return CURL_SEEKFUNC_FAIL;
+			}
+			// libcurl repeats a request by itself when a reused connection ends without a response, and the
+			// server may have run the request by then
+			if (state.final_responses == state.responses_before_body) {
+				state.replay_refused = true;
+				return CURL_SEEKFUNC_FAIL;
+			}
+			state.offset = 0;
+			return CURL_SEEKFUNC_OK;
+		}
+
+	private:
+		HTTPFSCurlClient &client;
+		const_data_ptr_t data;
+		idx_t size;
+		idx_t offset = 0;
+		//! The final responses of this transfer so far
+		idx_t final_responses = 0;
+		//! The final responses that had arrived when the current request was started
+		idx_t responses_before_request = 0;
+		//! The same for the request whose body was read last
+		idx_t responses_before_body = 0;
+		bool replay_refused = false;
+	};
+
 	class GetTransferState {
 	public:
 		GetTransferState(HTTPFSCurlClient &client_p, GetRequestInfo &request_p)
@@ -658,6 +770,7 @@ public:
 		request_info->url = info.url;
 
 		CURLcode res;
+		unique_ptr<PostBodyState> body;
 		{
 			CURLURLHandle url(curl_base_url);
 			SetRequestURL(url, info.url, info.path);
@@ -666,12 +779,14 @@ public:
 			curl->SetOption(CURLOPT_CURLU, url.Get());
 			if (info.send_post_as_get_request) {
 				curl->SetOption(CURLOPT_CUSTOMREQUEST, "GET");
+				// Set the body of the GET, which libcurl can send again
+				curl->SetOption(CURLOPT_POSTFIELDS, const_char_ptr_cast(info.buffer_in));
+				curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, NumericCast<curl_off_t>(info.buffer_in_len));
 			} else {
 				curl->SetOption(CURLOPT_POST, 1L);
+				// Set POST body
+				body = make_uniq<PostBodyState>(*this, info);
 			}
-			// Set POST body
-			curl->SetOption(CURLOPT_POSTFIELDS, const_char_ptr_cast(info.buffer_in));
-			curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, NumericCast<curl_off_t>(info.buffer_in_len));
 
 			// Add headers if any
 			curl->SetOption(CURLOPT_HTTPHEADER, curl_headers.Get());
@@ -687,7 +802,12 @@ public:
 		request_info->response_code = curl->GetResponseCode();
 		info.buffer_out = request_info->body;
 
-		return TransformBufferedResponseCurl(res);
+		auto response = TransformBufferedResponseCurl(res);
+		if (body && body->ReplayRefused()) {
+			response->request_error =
+			    "Lost response (the request is not sent again because the server may have processed it)";
+		}
+		return response;
 	}
 
 	void Cleanup() override {
@@ -698,6 +818,12 @@ public:
 				curl->SetOption(CURLOPT_URL, nullptr);
 				curl->SetOption(CURLOPT_HTTPHEADER, nullptr);
 				curl->SetOption(CURLOPT_POSTFIELDS, nullptr);
+				curl->SetOption(CURLOPT_READFUNCTION, nullptr);
+				curl->SetOption(CURLOPT_READDATA, nullptr);
+				curl->SetOption(CURLOPT_SEEKFUNCTION, nullptr);
+				curl->SetOption(CURLOPT_SEEKDATA, nullptr);
+				curl->SetOption(CURLOPT_PREREQFUNCTION, nullptr);
+				curl->SetOption(CURLOPT_PREREQDATA, nullptr);
 				curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(0));
 				curl->SetOption(CURLOPT_CUSTOMREQUEST, nullptr);
 				// Clearing POSTFIELDS selects POST, so restore a bodyless default before reuse.

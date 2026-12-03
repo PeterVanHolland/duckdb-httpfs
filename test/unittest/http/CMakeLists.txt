@@ -9,6 +9,7 @@ target_sources(
           http_test_helper.cpp
           openssl_test.cpp
           positional_read_test.cpp
+          post_replay_test.cpp
           range_read_test.cpp
           sequential_read_test.cpp
           tls_version_test.cpp)
